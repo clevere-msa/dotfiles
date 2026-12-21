@@ -503,7 +503,7 @@ resolve_chief() {
 }
 
 deliver_pending() {
-  local chief ids id event type classification message receipt
+  local chief ids id event type classification message receipt repo number expected live request valid_requests continue_delivery
   local triage_attempted=false
   ids="$(jq -r '
     .outbox | to_entries | sort_by(.value.triage_retry_at // 0, .value.delivery_status == "sent")[] | select(.value | (
@@ -558,6 +558,41 @@ deliver_pending() {
     if [[ -z "$chief" ]]; then
       printf 'Chief unavailable; event %s remains queued.\n' "$id" >&2
       continue
+    fi
+    # Revalidate every request immediately before delivery. A failed lookup leaves
+    # the event pending; it is not evidence that the PR is closed or stale.
+    if [[ "$type" == incoming_review_requested || "$type" == incoming_review_requested_summary || "$type" == incoming_* ]]; then
+      if [[ "$type" == incoming_review_requested_summary ]]; then
+        valid_requests='[]'
+        while IFS= read -r request; do
+          repo="$(jq -r '.repository // ""' <<<"$request")"; number="$(jq -r '.number // ""' <<<"$request")"; expected="$(jq -r '.head_sha // ""' <<<"$request")"
+          if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || ! "$number" =~ ^[0-9]+$ || -z "$expected" ]] || ! live="$("$gh_bin" api "repos/$repo/pulls/$number")" || ! jq -e '(.state | type == "string") and (.head.sha | type == "string")' <<<"$live" >/dev/null; then
+            valid_requests=''; break
+          fi
+          if jq -e --arg head "$expected" '.state == "open" and .head.sha == $head' <<<"$live" >/dev/null; then
+            valid_requests="$(jq -c --argjson request "$request" '. + [$request]' <<<"$valid_requests")"
+          fi
+        done < <(jq -c '.requests[]' <<<"$event")
+        [[ -n "$valid_requests" ]] || continue
+        if [[ "$valid_requests" != '[]' ]]; then
+          message="REVIEW REQUEST BACKLOG SUMMARY | $(jq -r '[.[] | "PR: \(.url) | repository: \(.repository) | number: \(.number) | title: \(.title) | author: \(.author) | head SHA: \(.head_sha) | draft: \(.draft) | request age: \(.request_age)"] | join(" || ")' <<<"$valid_requests")"
+          continue_delivery=true
+        else
+          continue_delivery=false
+        fi
+      else
+        repo="$(jq -r '.repository // ""' <<<"$event")"; number="$(jq -r '.number // ""' <<<"$event")"
+        expected="$(jq -r 'if .type == "incoming_review_requested" then .head_sha // "" else .observed_head // "" end' <<<"$event")"
+        if [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || ! "$number" =~ ^[0-9]+$ || -z "$expected" ]] || ! live="$("$gh_bin" api "repos/$repo/pulls/$number")" || ! jq -e '(.state | type == "string") and (.head.sha | type == "string")' <<<"$live" >/dev/null; then
+          continue
+        fi
+        continue_delivery=false
+        jq -e --arg head "$expected" '.state == "open" and .head.sha == $head' <<<"$live" >/dev/null && continue_delivery=true
+      fi
+      if ! "$continue_delivery"; then
+        state="$(jq -c --arg id "$id" '.outbox[$id].delivery_status="not_applicable"' <<<"$state")"; write_state
+        continue
+      fi
     fi
     # If this process dies after send, the durable uncertain state prevents a
     # blind duplicate on the next run; a human can inspect that event ID.
